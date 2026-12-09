@@ -254,3 +254,34 @@ test("logout invalidates a pending write even if the server responds after a lat
   assert.match($("rows").textContent, /Новый сеанс/);
   assert.doesNotMatch($("message").textContent, /Сохранено/);
 });
+
+test("inbox search uses visible data, and status/service/assignment filters combine", async () => {
+  const {$, loginAndLoad} = boot();
+  await loginAndLoad([
+    {...application, id: "invisible-app-key", clients: {full_name: "Тестовый Алёна", phone: "8 (000) 555-23-23"}},
+    {...application, service: "Аренда", status: "В работе", details: "Тестовая аренда", assigned_telegram_id: "hidden-staff"},
+  ]);
+  assert.match($("listCount").textContent, /2 из 2/);
+  $("search").value = "алена";
+  $("search").oninput();
+  assert.match($("rows").textContent, /Тестовый Алёна/);
+  assert.match($("listCount").textContent, /1 из 2/);
+  $("search").value = "+7 000 555 2323";
+  $("search").oninput();
+  assert.match($("rows").textContent, /Тестовый Алёна/);
+  $("search").value = "hidden-staff";
+  $("search").oninput();
+  assert.match($("rows").textContent, /ничего не найдено/);
+  $("clearFilters").onclick();
+  $("serviceFilter").value = "Аренда";
+  $("filter").value = "В работе";
+  $("assignmentFilter").value = "assigned";
+  $("assignmentFilter").onchange();
+  assert.match($("rows").textContent, /Тестовая аренда/);
+  assert.match($("listCount").textContent, /1 из 2/);
+  $("assignmentFilter").value = "unassigned";
+  $("assignmentFilter").onchange();
+  assert.match($("listCount").textContent, /0 из 2/);
+  $("clearFilters").onclick();
+  assert.match($("listCount").textContent, /2 из 2/);
+});

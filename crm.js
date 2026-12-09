@@ -46,7 +46,8 @@
     $("email").value = "";
     $("password").value = "";
     $("search").value = "";
-    $("filter").value = "";
+    clearListFilters();
+    setListVisibility(false);
     $("heading").textContent = "";
     $("rows").replaceChildren();
     $("stats").replaceChildren();
@@ -106,14 +107,62 @@
     return button;
   }
 
+  function setListVisibility(visible) {
+    $("search").hidden = !visible;
+    $("listTools").hidden = !visible || mode !== "apps";
+    $("listCount").hidden = !visible;
+    if (!visible) $("listCount").textContent = "";
+  }
+
+  function clearListFilters() {
+    $("search").value = "";
+    $("filter").value = "";
+    $("serviceFilter").value = "";
+    $("assignmentFilter").value = "";
+  }
+
+  function setServiceOptions(applications, previousValue = "") {
+    const services = [...new Set(applications.map(app => app.service)
+      .filter(value => typeof value === "string" && value.trim()))]
+      .sort((a, b) => a.localeCompare(b, "ru", {sensitivity: "base"}));
+    $("serviceFilter").replaceChildren(new Option("Все услуги", ""),
+      ...services.map(service => new Option(service, service)));
+    $("serviceFilter").value = services.includes(previousValue) ? previousValue : "";
+  }
+
+  function normalized(value) {
+    return String(value ?? "").normalize("NFKC").toLocaleLowerCase("ru")
+      .replace(/ё/g, "е").replace(/\s+/g, " ").trim();
+  }
+
+  function phoneDigits(value) {
+    const digits = String(value ?? "").replace(/\D/g, "");
+    return digits.length === 11 && digits.startsWith("8") ? "7" + digits.slice(1) : digits;
+  }
+
+  function searchMatches(item, query) {
+    if (!query) return true;
+    const client = mode === "apps" ? item.clients : item;
+    const fields = [client?.full_name, client?.phone];
+    if (mode === "apps") fields.push(item.service, item.status, item.details);
+    if (fields.some(value => normalized(value).includes(query))) return true;
+    const digits = phoneDigits(query);
+    return /^[+\d\s().-]+$/.test(query) && digits.length >= 3 &&
+      phoneDigits(client?.phone).includes(digits);
+  }
+
   function renderList() {
     if (!token || !listReady || mode === "tasks") return;
-    const search = $("search").value.trim().toLowerCase();
-    const filter = $("filter").value;
-    const data = items.filter(item => {
-      const match = JSON.stringify(item).toLowerCase().includes(search);
-      return match && (mode !== "apps" || !filter || item.status === filter);
-    });
+    const query = normalized($("search").value);
+    const status = $("filter").value;
+    const service = $("serviceFilter").value;
+    const assignment = $("assignmentFilter").value;
+    const data = items.filter(item => searchMatches(item, query) && (mode !== "apps" ||
+      ((!status || item.status === status) && (!service || item.service === service) &&
+       (!assignment || Boolean(item.assigned_telegram_id) === (assignment === "assigned")))));
+    $("listCount").textContent = "Показано: " + data.length + " из " + items.length + " загруженных.";
+    $("clearFilters").disabled = !(query || status || service || assignment);
+    setListVisibility(true);
     $("stats").replaceChildren();
     if (mode === "apps") {
       const counts = [
@@ -160,7 +209,7 @@
       }
       $("rows").append(article);
     }
-    if (!data.length) $("rows").append(card(["Нет записей."]));
+    if (!data.length) $("rows").append(card([items.length ? "По этим условиям ничего не найдено." : "Нет записей."]));
     syncControls();
   }
 
@@ -189,19 +238,19 @@
     syncControls();
   }
 
-  async function loadView(action) {
+  async function loadView(action, {keepFilters = false} = {}) {
     if (!token) return false;
     const s = session, v = ++view;
+    const retain = keepFilters && action === mode;
+    const previousService = retain ? $("serviceFilter").value : "";
     mode = action;
     items = [];
     listReady = false;
     $("heading").textContent = headings[action];
     $("stats").replaceChildren();
     $("rows").replaceChildren();
-    $("search").value = "";
-    $("search").hidden = action === "tasks";
-    $("filter").value = "";
-    $("filter").hidden = action !== "apps";
+    if (!retain) clearListFilters();
+    setListVisibility(false);
     $("taskform").hidden = true;
     $("taskapp").replaceChildren(new Option("Без заявки", ""));
     announce("Загрузка…");
@@ -215,7 +264,10 @@
       items = data;
       listReady = true;
       if (action === "tasks") renderCalendar(data, apps);
-      else renderList();
+      else {
+        if (action === "apps") setServiceOptions(data, previousService);
+        renderList();
+      }
       announce("");
       return true;
     } catch {
@@ -224,6 +276,7 @@
         $("rows").replaceChildren();
         $("stats").replaceChildren();
         $("taskform").hidden = true;
+        setListVisibility(false);
         syncControls();
         announce("Не удалось загрузить раздел. Откройте его ещё раз.");
       }
@@ -232,7 +285,7 @@
   }
 
   async function refreshWithMessage(s, action, message) {
-    const refresh = loadView(action);
+    const refresh = loadView(action, {keepFilters: true});
     const v = view;
     const updated = await refresh;
     if (current(s, v)) announce(updated ? message : message + " Список не обновился. Откройте раздел ещё раз.");
@@ -276,6 +329,9 @@
   for (const status of statuses) $("filter").append(new Option(status, status));
   $("search").oninput = renderList;
   $("filter").onchange = renderList;
+  $("serviceFilter").onchange = renderList;
+  $("assignmentFilter").onchange = renderList;
+  $("clearFilters").onclick = () => { clearListFilters(); renderList(); };
   $("apps").onclick = () => loadView("apps");
   $("clients").onclick = () => loadView("clients");
   $("calendar").onclick = () => loadView("tasks");

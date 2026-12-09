@@ -12,7 +12,9 @@ const script = fs.readFileSync(path.join(root, "crm.js"), "utf8");
 const syntheticToken = "synthetic-browser-token";
 const applicationId = "synthetic-app-1";
 const fixture = {id: applicationId, service: "Покупка", status: "Новая", details: "Тестовая заявка"};
-const client = {full_name: "Тестовый клиент"};
+const client = {full_name: "Алёна Тестовая", phone: "8 (000) 555-23-23"};
+const secondApplication = {id: "synthetic-app-2", service: "Аренда", status: "В работе",
+  assigned_telegram_id: "synthetic-other-staff", details: "Тестовая аренда"};
 const cors = {
   "access-control-allow-origin": origin,
   "access-control-allow-methods": "POST, OPTIONS",
@@ -29,7 +31,7 @@ async function run(browser, options, mode) {
   const pending = new Map();
   const unexpected = [];
   const calls = [];
-  let app = {...fixture};
+  let app = {...fixture, clients: client};
   let tasks = [];
   const pauseNext = action => {
     assert.ok(!pending.has(action));
@@ -79,7 +81,7 @@ async function run(browser, options, mode) {
       if (action === "login" && data.email === "crm@example.invalid" && data.password === "synthetic-pass") {
         json = {token: syntheticToken};
       } else if (authenticated && action === "apps") {
-        json = [{...app}];
+        json = [{...app}, secondApplication];
       } else if (authenticated && action === "clients") {
         json = [client];
       } else if (authenticated && action === "tasks") {
@@ -128,7 +130,35 @@ async function run(browser, options, mode) {
     assert.equal(await page.locator("#password").inputValue(), "");
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 
+    const rows = page.locator("#rows");
+    const count = page.locator("#listCount");
+    const query = page.locator("#search");
+    const status = page.locator("#filter");
+    const service = page.locator("#serviceFilter");
+    const assignment = page.locator("#assignmentFilter");
+    const clear = page.locator("#clearFilters");
+    assert.equal(await count.textContent(), "Показано: 2 из 2 загруженных.");
+
+    await query.fill(mode === "desktop" ? "АЛЕНА" : "+7 (000) 555-23-23");
+    await rows.getByText("Тестовая заявка").waitFor();
+    assert.equal(await count.textContent(), "Показано: 1 из 2 загруженных.");
+    await query.fill("synthetic-other-staff");
+    await rows.getByText("По этим условиям ничего не найдено.").waitFor();
+    assert.equal(await count.textContent(), "Показано: 0 из 2 загруженных.");
+    await clear.click();
+    await service.selectOption("Аренда");
+    await status.selectOption("В работе");
+    await assignment.selectOption("assigned");
+    await rows.getByText("Тестовая аренда").waitFor();
+    assert.equal(await count.textContent(), "Показано: 1 из 2 загруженных.");
+    await assignment.selectOption("unassigned");
+    assert.equal(await count.textContent(), "Показано: 0 из 2 загруженных.");
+    await clear.click();
+    assert.equal(await count.textContent(), "Показано: 2 из 2 загруженных.");
+
     if (mode === "desktop") {
+      await service.selectOption("Покупка");
+      await assignment.selectOption("unassigned");
       const save = pauseNext("change");
       const take = page.getByRole("button", {name: "Взять в работу", exact: true});
       await take.evaluate(button => { button.click(); button.click(); });
@@ -137,6 +167,10 @@ async function run(browser, options, mode) {
       assert.ok(await take.isDisabled());
       save.release();
       await page.getByText("Сохранено. Клиент уведомлён.", {exact: true}).waitFor();
+      assert.equal(await count.textContent(), "Показано: 0 из 2 загруженных.");
+      assert.equal(await assignment.inputValue(), "unassigned");
+      assert.equal(await service.inputValue(), "Покупка");
+      await assignment.selectOption("assigned");
       await page.getByLabel("Статус заявки").selectOption("Завершена");
       await page.getByRole("button", {name: "Сохранить статус"}).click();
       await page.getByText(/Запись уже изменилась/).waitFor();
@@ -146,7 +180,7 @@ async function run(browser, options, mode) {
       await page.locator("#apps").click();
       await old.start();
       await page.locator("#clients").click();
-      await page.getByText("Тестовый клиент", {exact: true}).waitFor();
+      await rows.getByText("Алёна Тестовая").waitFor();
       const response = page.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST" &&
         r.request().postDataJSON().action === "apps");
       old.release();
@@ -154,7 +188,8 @@ async function run(browser, options, mode) {
       // Give the fetch callback once its complete response body is available.
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert.equal(await page.locator("#heading").textContent(), "Клиенты");
-      assert.equal(await page.locator("#rows").textContent(), "Тестовый клиент");
+      assert.match(await rows.textContent(), /Алёна Тестовая/);
+      assert.doesNotMatch(await rows.textContent(), /Тестовая заявка|Тестовая аренда/);
 
       const afterLogout = pauseNext("apps");
       await page.locator("#apps").click();
