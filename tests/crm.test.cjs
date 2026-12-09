@@ -1,0 +1,256 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const root = path.join(__dirname, "..");
+const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+const source = fs.readFileSync(path.join(root, "crm.js"), "utf8");
+const submit = {preventDefault() {}};
+
+class Element {
+  constructor(tagName = "div") {
+    this.tagName = tagName;
+    this.children = [];
+    this.dataset = {};
+    this.value = "";
+  }
+  set textContent(value) {
+    this.valueText = String(value);
+    this.children = [];
+  }
+  get textContent() {
+    return (this.valueText || "") + this.children.map(child => typeof child === "string" ? child : child.textContent).join("");
+  }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.valueText = ""; this.children = children; }
+  setAttribute() {}
+  buttons(label) {
+    return this.children.flatMap(child => typeof child === "string" ? [] :
+      [...(child.tagName === "button" && child.textContent === label ? [child] : []), ...child.buttons(label)]);
+  }
+  querySelectorAll(selector) {
+    assert.equal(selector, "[data-write]");
+    return this.children.flatMap(child => typeof child === "string" ? [] :
+      [...("write" in child.dataset ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+}
+
+function boot() {
+  const elements = {};
+  for (const [, tag, attrs, id] of html.matchAll(/<([a-z][a-z0-9]*) ([^>]*?\bid="([^"]+)"[^>]*)>/gi)) {
+    elements[id] = new Element(tag);
+    elements[id].hidden = /\bhidden\b/.test(attrs);
+    if (/\bdata-write\b/.test(attrs)) elements[id].dataset.write = "";
+  }
+  const $ = id => {
+    assert.ok(Object.hasOwn(elements, id), "Missing element in production entry point: " + id);
+    return elements[id];
+  };
+  $("panel").append($("rows"), $("taskform"));
+  $("taskform").append($("taskSubmit"));
+  $("taskform").reset = () => {
+    for (const id of ["tasktitle", "taskdate", "taskplace", "taskapp"]) $(id).value = "";
+    $("kind").value = "task";
+  };
+  const requests = [];
+  vm.runInNewContext(source, {
+    document: {getElementById: $, createElement: tag => new Element(tag)},
+    AbortController,
+    Option: class extends Element {
+      constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
+    },
+    fetch: (url, opts) => new Promise(resolve => {
+      assert.equal(url, "https://epdwenynvnhpdfsmcxlk.supabase.co/functions/v1/crm");
+      assert.equal(opts.method, "POST");
+      assert.equal(opts.cache, "no-store");
+      assert.equal(opts.credentials, "omit");
+      const data = JSON.parse(opts.body);
+      requests.push({
+        data, signal: opts.signal, authorization: opts.headers.Authorization,
+        resolve: (value, status = 200) => resolve({status, ok: status === 200, json: async () => value}),
+      });
+    }),
+  });
+  const flush = () => new Promise(setImmediate);
+  const next = action => {
+    const req = requests.shift();
+    assert.equal(req?.data.action, action);
+    return req;
+  };
+  async function login(token = "fictional-client-token") {
+    $("email").value = "test@example.invalid";
+    $("password").value = "fictional-password";
+    const pending = $("form").onsubmit(submit);
+    next("login").resolve({token});
+    await flush();
+    return {pending, apps: next("apps")};
+  }
+  async function loginAndLoad(apps = []) {
+    const result = await login();
+    result.apps.resolve(apps);
+    await result.pending;
+  }
+  async function openCalendar(tasks = [], apps = []) {
+    const pending = $("calendar").onclick();
+    next("tasks").resolve(tasks);
+    next("apps").resolve(apps);
+    await pending;
+  }
+  return {$, next, requests, flush, login, loginAndLoad, openCalendar};
+}
+
+const application = {id: "synthetic-app-1", service: "Покупка", status: "Новая", details: "Тестовая заявка"};
+
+test("index.html connects exactly the tested script and retains the CRM entry point", () => {
+  assert.match(html, /<script src="\.\/crm\.js" defer><\/script>/);
+  assert.doesNotMatch(html, /<script>(?!<\/script>)/);
+  assert.match(html, /id="panel" hidden/);
+  assert.match(html, /id="taskform" hidden/);
+});
+
+test("double sign-in is blocked, password is cleared, authenticated read uses bearer", async () => {
+  const {$, next, requests, flush} = boot();
+  $("email").value = " test@example.invalid ";
+  $("password").value = "some-test-password";
+  const first = $("form").onsubmit(submit);
+  await $("form").onsubmit(submit);
+  assert.equal($("loginSubmit").disabled, true);
+  assert.equal(requests.length, 1);
+  const req = next("login");
+  assert.equal(req.data.email, "test@example.invalid");
+  assert.equal(req.authorization, undefined);
+  req.resolve({token: "synthetic-token"});
+  await flush();
+  const applications = next("apps");
+  assert.equal(applications.authorization, "Bearer synthetic-token");
+  applications.resolve([application]);
+  await first;
+  assert.equal($("password").value, "");
+  assert.equal($("panel").hidden, false);
+  assert.match($("rows").textContent, /Тестовая заявка/);
+});
+
+test("older response cannot replace a newer tab", async () => {
+  const {$, login, next} = boot();
+  const {pending, apps} = await login();
+  const clients = $("clients").onclick();
+  next("clients").resolve([{full_name: "Тестовый клиент"}]);
+  await clients;
+  apps.resolve([application]);
+  await pending;
+  assert.equal($("heading").textContent, "Клиенты");
+  assert.match($("rows").textContent, /Тестовый клиент/);
+  assert.doesNotMatch($("rows").textContent, /Тестовая заявка/);
+});
+
+test("logout aborts reads, clears previous records, and ignores late responses", async () => {
+  const {$, loginAndLoad, next} = boot();
+  await loginAndLoad([application]);
+  $("tasktitle").value = "Не сохранять после выхода";
+  const clients = $("clients").onclick();
+  const request = next("clients");
+  $("logout").onclick();
+  assert.equal(request.signal.aborted, true);
+  assert.equal($("tasktitle").value, "");
+  assert.equal($("email").value, "");
+  request.resolve([{full_name: "Поздний ответ"}]);
+  await clients;
+  assert.equal($("panel").hidden, true);
+  assert.equal($("rows").textContent, "");
+  assert.equal($("message").textContent, "");
+});
+
+test("HTTP 403 on a CRM read returns to sign-in and clears records", async () => {
+  const {$, loginAndLoad, next} = boot();
+  await loginAndLoad([application]);
+  const pending = $("clients").onclick();
+  next("clients").resolve(null, 403);
+  await pending;
+  assert.equal($("panel").hidden, true);
+  assert.equal($("rows").textContent, "");
+  assert.match($("message").textContent, /Доступ к CRM не подтверждён/);
+});
+
+test("two clicks on a write send one POST; HTTP 409 refreshes rather than claiming success", async () => {
+  const {$, loginAndLoad, next, requests, flush} = boot();
+  await loginAndLoad([application]);
+  const [take] = $("rows").buttons("Взять в работу");
+  const pending = take.onclick();
+  await take.onclick();
+  assert.equal(take.disabled, true);
+  assert.equal(requests.length, 1);
+  next("change").resolve(null, 409);
+  await flush();
+  next("apps").resolve([{...application, assigned_telegram_id: "synthetic-owner", status: "В работе"}]);
+  await pending;
+  assert.match($("rows").textContent, /В работе/);
+  assert.match($("message").textContent, /Запись уже изменилась/);
+  assert.doesNotMatch($("message").textContent, /Сохранено/);
+});
+
+test("malformed write acknowledgement does not report success and preserves task fields", async () => {
+  const {$, loginAndLoad, openCalendar, next, requests} = boot();
+  await loginAndLoad();
+  await openCalendar();
+  $("kind").value = "task";
+  $("tasktitle").value = "Проверка календаря";
+  $("taskdate").value = "2026-12-10T12:15";
+  const pending = $("taskform").onsubmit(submit);
+  await $("taskform").onsubmit(submit);
+  assert.equal(requests.length, 1);
+  const request = next("task_add");
+  assert.equal(request.data.due_at, "2026-12-10T12:15:00+07:00");
+  request.resolve({unrelated: true});
+  await pending;
+  assert.equal($("tasktitle").value, "Проверка календаря");
+  assert.match($("message").textContent, /Подтверждение записи не получено/);
+});
+
+test("acknowledged task write is success even if refresh fails; calendar never shows an old list", async () => {
+  const {$, loginAndLoad, openCalendar, next, flush} = boot();
+  await loginAndLoad();
+  await openCalendar([{id: "synthetic-t1", title: "Старая задача", due_at: "2026-12-11T12:15:00+07:00"}]);
+  $("kind").value = "task";
+  $("tasktitle").value = "Добавить задачу";
+  $("taskdate").value = "2026-12-10T12:15";
+  const pending = $("taskform").onsubmit(submit);
+  next("task_add").resolve({ok: true});
+  await flush();
+  next("tasks").resolve(null, 500);
+  next("apps").resolve([]);
+  await pending;
+  assert.equal($("tasktitle").value, "");
+  assert.doesNotMatch($("rows").textContent, /Старая задача/);
+  assert.match($("message").textContent, /Задача добавлена\. Список не обновился/);
+});
+
+test("confirmed status and notification are shown only after a positive acknowledgement", async () => {
+  const {$, loginAndLoad, next, flush} = boot();
+  await loginAndLoad([application]);
+  const [take] = $("rows").buttons("Взять в работу");
+  const pending = take.onclick();
+  next("change").resolve({ok: true, notified: true});
+  await flush();
+  next("apps").resolve([{...application, assigned_telegram_id: "synthetic-owner", status: "В работе"}]);
+  await pending;
+  assert.match($("rows").textContent, /В работе/);
+  assert.equal($("message").textContent, "Сохранено. Клиент уведомлён.");
+});
+
+test("logout invalidates a pending write even if the server responds after a later sign-in", async () => {
+  const {$, loginAndLoad, next, requests} = boot();
+  await loginAndLoad([application]);
+  const [take] = $("rows").buttons("Взять в работу");
+  const pending = take.onclick();
+  const oldWrite = next("change");
+  $("logout").onclick();
+  await loginAndLoad([{...application, details: "Новый сеанс"}]);
+  assert.equal(oldWrite.signal.aborted, true);
+  oldWrite.resolve({ok: true, notified: true});
+  await pending;
+  assert.equal(requests.length, 0);
+  assert.match($("rows").textContent, /Новый сеанс/);
+  assert.doesNotMatch($("message").textContent, /Сохранено/);
+});
