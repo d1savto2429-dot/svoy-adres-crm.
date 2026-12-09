@@ -1,7 +1,11 @@
 (() => {
   "use strict";
 
-  const endpoint = "https://epdwenynvnhpdfsmcxlk.supabase.co/functions/v1/crm";
+  // Keep the existing API everywhere except the explicit loopback-only fixture page.
+  const address = globalThis.location;
+  const localPreview = address?.protocol === "http:" && address.hostname === "127.0.0.1" &&
+    address.pathname === "/crm-preview-ui/" && address.search === "?local-preview=1";
+  const endpoint = localPreview ? "/crm-preview" : "https://epdwenynvnhpdfsmcxlk.supabase.co/functions/v1/crm";
   const $ = id => document.getElementById(id);
   const statuses = ["Новая", "В работе", "Ожидаем документы", "Назначена встреча", "Завершена", "Отменена"];
   const activeStatuses = new Set(statuses.slice(1, 4));
@@ -67,7 +71,8 @@
     }
   }
 
-  async function api(action, body, requestSession = session) {
+  async function api(action, body, requestSession = session, candidateToken) {
+    const bearer = candidateToken ?? token;
     const response = await fetch(endpoint, {
       method: "POST",
       cache: "no-store",
@@ -75,12 +80,12 @@
       referrerPolicy: "no-referrer",
       redirect: "error",
       signal: controller.signal,
-      headers: {"Content-Type": "application/json", ...(token ? {Authorization: "Bearer " + token} : {})},
+      headers: {"Content-Type": "application/json", ...(bearer ? {Authorization: "Bearer " + bearer} : {})},
       body: JSON.stringify({action, ...body}),
     });
     if (requestSession !== session) return null;
     if (!response.ok) {
-      if (action !== "login" && (response.status === 401 || response.status === 403)) {
+      if (action !== "login" && candidateToken === undefined && (response.status === 401 || response.status === 403)) {
         resetSession(response.status === 401
           ? "Срок входа истёк. Войдите снова."
           : "Доступ к CRM не подтверждён. Войдите снова.");
@@ -151,6 +156,10 @@
       phoneDigits(client?.phone).includes(digits);
   }
 
+  function isAssigned(item) {
+    return localPreview ? item.assigned === true : Boolean(item.assigned_telegram_id);
+  }
+
   function renderList() {
     if (!token || !listReady || mode === "tasks") return;
     const query = normalized($("search").value);
@@ -159,7 +168,7 @@
     const assignment = $("assignmentFilter").value;
     const data = items.filter(item => searchMatches(item, query) && (mode !== "apps" ||
       ((!status || item.status === status) && (!service || item.service === service) &&
-       (!assignment || Boolean(item.assigned_telegram_id) === (assignment === "assigned")))));
+       (!assignment || isAssigned(item) === (assignment === "assigned")))));
     $("listCount").textContent = "Показано: " + data.length + " из " + items.length + " загруженных.";
     $("clearFilters").disabled = !(query || status || service || assignment);
     setListVisibility(true);
@@ -190,12 +199,18 @@
         const contact = document.createElement("p");
         contact.textContent = [item.clients?.full_name, item.clients?.phone].filter(Boolean).join(" · ");
         article.append(contact);
-        if (!item.assigned_telegram_id && item.status === "Новая") {
+        if (localPreview) {
+          const previewId = document.createElement("p");
+          previewId.dataset.previewApplicationId = item.id;
+          previewId.textContent = "ID тестовой заявки: " + item.id;
+          article.append(previewId);
+        }
+        if (!isAssigned(item) && item.status === "Новая" && (!localPreview || item.version === 0)) {
           article.append(writeButton("Взять в работу", () => {
-            if (current(renderedSession, renderedView)) return change(item.id, {take: true});
+            if (current(renderedSession, renderedView)) return change(item.id, localPreview ? {take: true, expected_version: item.version} : {take: true});
           }));
         }
-        if (item.assigned_telegram_id) {
+        if (!localPreview && isAssigned(item)) {
           const select = document.createElement("select");
           select.setAttribute("aria-label", "Статус заявки");
           for (const status of statuses) select.append(new Option(status, status));
@@ -321,7 +336,9 @@
   }
 
   function change(id, data) {
-    return mutate("change", {id, ...data}, result => result.notified === true
+    return mutate("change", {id, ...data}, result => localPreview
+      ? "Сохранено в тестовой очереди. Уведомления не отправлялись."
+      : result.notified === true
       ? "Сохранено. Клиент уведомлён."
       : "Сохранено. Уведомление не подтверждено.");
   }
@@ -358,6 +375,16 @@
     });
   };
 
+  if (localPreview) {
+    $("localPreviewNotice").hidden = false;
+    $("localKeyLabel").hidden = false;
+    $("email").disabled = true;
+    $("email").hidden = true;
+    $("password").placeholder = "Временный ключ из запуска";
+    $("password").setAttribute("autocomplete", "off");
+    $("password").maxLength = 64;
+  }
+
   $("form").onsubmit = async event => {
     event.preventDefault();
     if (loginPending || token) return;
@@ -366,10 +393,19 @@
     syncControls();
     announce("Проверка входа…");
     try {
-      const data = await api("login", {email: $("email").value.trim(), password: $("password").value}, s);
-      if (s !== session) return;
-      if (typeof data?.token !== "string" || !data.token.trim()) throw new Error("Missing token");
-      token = data.token;
+      if (localPreview) {
+        const candidate = $("password").value;
+        if (!/^[a-f0-9]{64}$/.test(candidate)) throw new ApiError(403);
+        const queue = await api("apps", {}, s, candidate);
+        if (s !== session) return;
+        if (!Array.isArray(queue)) throw new Error("Invalid preview response");
+        token = candidate;
+      } else {
+        const data = await api("login", {email: $("email").value.trim(), password: $("password").value}, s);
+        if (s !== session) return;
+        if (typeof data?.token !== "string" || !data.token.trim()) throw new Error("Missing token");
+        token = data.token;
+      }
       $("password").value = "";
       $("login").hidden = true;
       $("panel").hidden = false;
@@ -377,9 +413,14 @@
     } catch (error) {
       if (s === session) {
         $("password").value = "";
-        announce(error.status === 401 ? "Неверный email или пароль."
-          : error.status === 403 ? "У этой учётной записи нет доступа к CRM."
-          : "Не удалось войти. Проверьте соединение и повторите.");
+        if (localPreview) {
+          announce(error.status === 403 ? "Неверный временный ключ."
+            : "Не удалось открыть тестовую очередь. Включите локальный режим CRM.");
+        } else {
+          announce(error.status === 401 ? "Неверный email или пароль."
+            : error.status === 403 ? "У этой учётной записи нет доступа к CRM."
+            : "Не удалось войти. Проверьте соединение и повторите.");
+        }
       }
     } finally {
       if (s === session) {

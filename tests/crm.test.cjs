@@ -37,7 +37,7 @@ class Element {
   }
 }
 
-function boot() {
+function boot({location, expectLocal = false} = {}) {
   const elements = {};
   for (const [, tag, attrs, id] of html.matchAll(/<([a-z][a-z0-9]*) ([^>]*?\bid="([^"]+)"[^>]*)>/gi)) {
     elements[id] = new Element(tag);
@@ -58,11 +58,12 @@ function boot() {
   vm.runInNewContext(source, {
     document: {getElementById: $, createElement: tag => new Element(tag)},
     AbortController,
+    location,
     Option: class extends Element {
       constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
     },
     fetch: (url, opts) => new Promise(resolve => {
-      assert.equal(url, "https://epdwenynvnhpdfsmcxlk.supabase.co/functions/v1/crm");
+      assert.equal(url, expectLocal ? "/crm-preview" : "https://epdwenynvnhpdfsmcxlk.supabase.co/functions/v1/crm");
       assert.equal(opts.method, "POST");
       assert.equal(opts.cache, "no-store");
       assert.equal(opts.credentials, "omit");
@@ -284,4 +285,70 @@ test("inbox search uses visible data, and status/service/assignment filters comb
   assert.match($("listCount").textContent, /0 из 2/);
   $("clearFilters").onclick();
   assert.match($("listCount").textContent, /2 из 2/);
+});
+
+const localPage = {protocol: "http:", hostname: "127.0.0.1", pathname: "/crm-preview-ui/", search: "?local-preview=1"};
+const previewFixture = {...application, assigned: false, version: 0};
+const previewKey = "f".repeat(64);
+
+test("preview must be explicitly opted in on the exact loopback URL", async () => {
+  for (const address of [
+    {...localPage, hostname: "localhost"},
+    {...localPage, hostname: "example.invalid"},
+    {...localPage, protocol: "https:"},
+    {...localPage, pathname: "/"},
+    {...localPage, search: ""},
+    {...localPage, search: "?local-preview=1&extra=1"},
+  ]) {
+    const {$, next} = boot({location: address});
+    assert.equal($("localPreviewNotice").hidden, true);
+    assert.equal($("email").disabled, undefined);
+    const attempt = $("form").onsubmit(submit);
+    next("login").resolve(null, 401);
+    await attempt;
+    assert.equal($("panel").hidden, true);
+  }
+});
+
+test("restricted preview uses only the bearer and a versioned take; never claims notification", async () => {
+  const {$, next, requests, flush} = boot({location: localPage, expectLocal: true});
+  assert.equal($("localPreviewNotice").hidden, false);
+  assert.equal($("email").disabled, true);
+  $("password").value = "wrong format";
+  await $("form").onsubmit(submit);
+  assert.equal(requests.length, 0);
+  assert.match($("message").textContent, /Неверный временный ключ/);
+  $("password").value = previewKey;
+  const login = $("form").onsubmit(submit);
+  const proof = next("apps");
+  assert.deepEqual(proof.data, {action: "apps"});
+  assert.equal(proof.authorization, "Bearer " + previewKey);
+  proof.resolve([previewFixture]);
+  await flush();
+  next("apps").resolve([previewFixture]);
+  await login;
+  assert.equal($("password").value, "");
+  assert.match($("rows").textContent, /ID тестовой заявки: synthetic-app-1/);
+  const [take] = $("rows").buttons("Взять в работу");
+  const pending = take.onclick();
+  const change = next("change");
+  assert.deepEqual(change.data, {action: "change", id: previewFixture.id, take: true, expected_version: 0});
+  assert.equal(change.authorization, "Bearer " + previewKey);
+  change.resolve({ok: true, status: "В работе", version: 1, notified: false});
+  await flush();
+  next("apps").resolve([{...previewFixture, assigned: true, status: "В работе", version: 1}]);
+  await pending;
+  assert.match($("rows").textContent, /В работе/);
+  assert.equal($("rows").buttons("Сохранить статус").length, 0);
+  assert.equal($("message").textContent, "Сохранено в тестовой очереди. Уведомления не отправлялись.");
+});
+
+test("production take request retains v5 shape without expected_version", async () => {
+  const {$, loginAndLoad, next} = boot();
+  await loginAndLoad([application]);
+  const pending = $("rows").buttons("Взять в работу")[0].onclick();
+  const change = next("change");
+  assert.deepEqual(change.data, {action: "change", id: application.id, take: true});
+  change.resolve(null, 400);
+  await pending;
 });
