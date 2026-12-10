@@ -635,3 +635,192 @@ test("live v5 status form continues sending the original change action without a
   await pending;
   assert.equal(page.$("message").textContent, "Сохранено. Клиент уведомлён.");
 });
+
+const meetingLabel = "Назначить встречу";
+const meetingInputLabel = "Дата и время встречи (Новосибирск)";
+const meetingLocal = "2026-12-11T00:14";
+const meetingAt = "2026-12-10T17:14:00.000Z";
+const meetingFixture = {...statusFixture, meeting_at: null, can_schedule_meeting: true};
+const appointment = {...meetingFixture, status: "Назначена встреча", version: 2,
+  can_schedule_meeting: false, meeting_at: meetingAt, allowed_statuses: []};
+const meetingReceipt = {ok: true, status: appointment.status, version: 2, meeting_at: meetingAt, notified: false};
+const meetingInput = (page, card = 0) => page.$("rows").children[card].children
+  .find(node => node.tagName === "label")?.children
+  .find(node => node.tagName === "input" && Object.hasOwn(node.dataset, "meetingLocal"));
+
+test("the date and booking control appear only with a valid loopback meeting grant", async () => {
+  const variants = [
+    statusFixture,
+    {...meetingFixture, can_schedule_meeting: false},
+    {...meetingFixture, can_schedule_meeting: "true"},
+    {...meetingFixture, meeting_at: undefined},
+    {...meetingFixture, meeting_at: "2026-02-31T12:00:00.000Z"},
+    {...meetingFixture, meeting_at: meetingAt},
+    {...meetingFixture, assigned: false},
+    {...meetingFixture, id: "not-a-uuid"},
+    {...meetingFixture, version: "1"},
+    {...meetingFixture, version: -1},
+    {...meetingFixture, version: 0},
+    {...meetingFixture, version: 1.5},
+    {...meetingFixture, version: 2147483647},
+    {...meetingFixture, status: awaitDocs},
+    {...meetingFixture, status: "Завершена"},
+    {...appointment, can_schedule_meeting: true},
+    {...appointment, meeting_at: "2026-12-10T17:14:00Z"},
+  ];
+  const page = await openContactPreview([...variants, meetingFixture]);
+  assert.equal(page.$("rows").buttons(meetingLabel).length, 1);
+  assert.match(page.$("rows").textContent, /Дата и время встречи \(Новосибирск\)/);
+  assert.doesNotMatch(page.$("rows").textContent, /Встреча:/);
+  const control = meetingInput(page, variants.length);
+  assert.equal(control.type, "datetime-local");
+  assert.equal(control.step, "60");
+  assert.equal(control.value, "");
+  assert.equal(control.disabled, false);
+  assert.deepEqual(page.requests, []);
+});
+
+test("booking validates the wall-clock minute, prevents repeated writes, and displays the stored meeting in Novosibirsk", async () => {
+  const page = await openContactPreview([meetingFixture]);
+  const [button] = page.$("rows").buttons(meetingLabel);
+  assert.ok(Object.hasOwn(button.dataset, "meetingAction"));
+  const input = meetingInput(page);
+  assert.equal(page.$("rows").children[0].children.find(node => node.tagName === "label").textContent, meetingInputLabel);
+  for (const bad of ["", "2026-02-29T00:14", "2026-12-10T25:30", "2026-12-10T17:14Z",
+    "2026-12-10T17:14:30", "0000-12-10T17:14", "2026-12-10 17:14"]) {
+    input.value = bad;
+    assert.equal(button.onclick(), undefined);
+    assert.match(page.$("message").textContent, /Укажите корректные дату и время встречи по Новосибирску/);
+    assert.deepEqual(page.requests, []);
+  }
+  input.value = meetingLocal;
+  const pending = button.onclick();
+  assert.equal(button.disabled, true);
+  assert.equal(input.disabled, true);
+  assert.equal(button.onclick(), undefined);
+  assert.equal(page.requests.length, 1);
+  assert.doesNotMatch(page.$("message").textContent, /Встреча назначена/);
+  const req = page.next("schedule_meeting");
+  assert.equal(req.authorization, "Bearer " + previewKey);
+  assert.deepEqual(req.data, {action: "schedule_meeting", id: meetingFixture.id, scheduled_local: meetingLocal, expected_version: 1});
+  req.resolve(meetingReceipt);
+  await page.flush();
+  assert.doesNotMatch(page.$("message").textContent, /Встреча назначена/);
+  page.next("apps").resolve([appointment]);
+  await pending;
+  assert.equal(page.$("message").textContent, "Встреча назначена. Уведомления не отправлялись.");
+  assert.match(page.$("rows").textContent, /Встреча: 11\.12\.2026,?\s+00:14 \(Новосибирск\)/);
+  assert.match(page.$("rows").textContent, /Первый контакт:/);
+  assert.equal(page.$("rows").buttons(meetingLabel).length, 0);
+  const rendered = page.$("rows").children[0].children.flatMap(node => node.children ?? []).find(node =>
+    node.tagName === "time" && Object.hasOwn(node.dataset, "meetingAt"));
+  assert.equal(rendered.dateTime, meetingAt);
+  assert.equal(meetingInput(page), undefined);
+  assert.deepEqual(page.requests, []);
+});
+
+test("a booking conflict refreshes server history instead of claiming the stale write", async () => {
+  const page = await openContactPreview([meetingFixture]);
+  meetingInput(page).value = meetingLocal;
+  const pending = page.$("rows").buttons(meetingLabel)[0].onclick();
+  page.next("schedule_meeting").resolve(null, 409);
+  await page.flush();
+  page.next("apps").resolve([appointment]);
+  await pending;
+  assert.match(page.$("message").textContent, /Запись уже изменилась/);
+  assert.doesNotMatch(page.$("message").textContent, /Встреча назначена/);
+  assert.equal(page.$("rows").buttons(meetingLabel).length, 0);
+  assert.match(page.$("rows").textContent, /Встреча: 11\.12\.2026,?\s+00:14/);
+});
+
+test("booking errors and malformed or mismatched receipts never imply that a meeting was scheduled", async () => {
+  for (const [http, reply, wanted] of [
+    [400, null, /Сервер отклонил дату или назначение встречи/],
+    [422, null, /Сервер отклонил дату или назначение встречи/],
+    [404, null, /Заявка больше недоступна/],
+    [500, null, /Назначение встречи не подтверждено/],
+    [200, {ok: true}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, status: inProgress}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, version: 3}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, version: "2"}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, notified: true}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, debug: true}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, meeting_at: null}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, meeting_at: "2026-12-10T17:14:00Z"}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, meeting_at: "2026-12-11T00:14:00.000+07:00"}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, meeting_at: "2026-12-10T17:14:30.000Z"}, /Назначение встречи не подтверждено/],
+    [200, {...meetingReceipt, meeting_at: "2026-12-10T17:15:00.000Z"}, /Назначение встречи не подтверждено/],
+  ]) {
+    const page = await openContactPreview([meetingFixture]);
+    const input = meetingInput(page);
+    input.value = meetingLocal;
+    const [button] = page.$("rows").buttons(meetingLabel);
+    const pending = button.onclick();
+    page.next("schedule_meeting").resolve(reply, http);
+    await pending;
+    assert.match(page.$("message").textContent, wanted);
+    assert.doesNotMatch(page.$("message").textContent, /Встреча назначена|Клиент уведомлён/);
+    assert.equal(button.disabled, false);
+    assert.equal(input.disabled, false);
+    assert.equal(input.value, meetingLocal);
+    assert.deepEqual(page.requests, []);
+  }
+});
+
+test("denied booking or logout cannot leave a late success in the preview", async () => {
+  const page = await openContactPreview([meetingFixture]);
+  meetingInput(page).value = meetingLocal;
+  const denied = page.$("rows").buttons(meetingLabel)[0].onclick();
+  page.next("schedule_meeting").resolve(null, 403);
+  await denied;
+  assert.equal(page.$("panel").hidden, true);
+  assert.match(page.$("message").textContent, /Доступ к CRM не подтверждён/);
+  const second = await openContactPreview([meetingFixture]);
+  meetingInput(second).value = meetingLocal;
+  const pending = second.$("rows").buttons(meetingLabel)[0].onclick();
+  const request = second.next("schedule_meeting");
+  second.$("logout").onclick();
+  assert.equal(request.signal.aborted, true);
+  request.resolve(meetingReceipt);
+  await pending;
+  assert.equal(second.$("rows").textContent, "");
+  assert.equal(second.$("message").textContent, "");
+  assert.deepEqual(second.requests, []);
+});
+
+test("a scheduled meeting is not first contact; an assigned actor needs the separate grant to mark it", async () => {
+  const row = {...appointment, first_contact_at: null, can_mark_first_contact: true};
+  const page = await openContactPreview([
+    row, {...row, can_mark_first_contact: false}, {...row, assigned: false},
+  ]);
+  assert.equal(page.$("rows").buttons(contactLabel).length, 1);
+  assert.doesNotMatch(page.$("rows").textContent, /Первый контакт:/);
+  const pending = page.$("rows").buttons(contactLabel)[0].onclick();
+  const req = page.next("mark_first_contact");
+  assert.deepEqual(req.data, {action: "mark_first_contact", id: row.id});
+  req.resolve({ok: true, first_contact_at: recordedAt, replayed: false});
+  await page.flush();
+  page.next("apps").resolve([appointment]);
+  await pending;
+  assert.match(page.$("rows").textContent, /Встреча:/);
+  assert.match(page.$("rows").textContent, /Первый контакт:/);
+});
+
+test("v5 keeps the original meeting status action and never displays loopback booking fields", async () => {
+  const normal = boot();
+  const legacy = {...meetingFixture, assigned_telegram_id: "synthetic-staff"};
+  await normal.loginAndLoad([legacy]);
+  assert.equal(normal.$("rows").buttons(meetingLabel).length, 0);
+  assert.equal(meetingInput(normal), undefined);
+  const select = normal.$("rows").children[0].children.find(node => node.tagName === "select");
+  select.value = appointment.status;
+  const pending = normal.$("rows").buttons("Сохранить статус")[0].onclick();
+  const request = normal.next("change");
+  assert.deepEqual(request.data, {action: "change", id: legacy.id, status: appointment.status});
+  request.resolve({ok: true, notified: false});
+  await normal.flush();
+  normal.next("apps").resolve([{...legacy, ...appointment}]);
+  await pending;
+  assert.doesNotMatch(normal.$("rows").textContent, /Встреча:/);
+  assert.equal(normal.$("message").textContent, "Сохранено. Уведомление не подтверждено.");
+});

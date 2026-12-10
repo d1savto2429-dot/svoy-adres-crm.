@@ -14,7 +14,11 @@
   const previewUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const contactIso = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-](?:0\d|1\d|2[0-3]):[0-5]\d)$/;
   const confirmContact = "Подтверждаете, что уже связались с клиентом? Отметка сохраняется только в тестовой CRM. Уведомления не отправляются.";
-  let contactFormatter;
+  const meetingStatus = "Назначена встреча";
+  const meetingActionLabel = "Назначить встречу";
+  const meetingInputLabel = "Дата и время встречи (Новосибирск)";
+  const novosibirskZone = "Asia/Novosibirsk";
+  let novosibirskDisplayFormatter, novosibirskMinuteFormatter;
 
   let token = "";
   let items = [];
@@ -179,6 +183,35 @@
     return Number.isFinite(date.getTime()) ? date : null;
   }
 
+  function formatNovosibirsk(date) {
+    novosibirskDisplayFormatter ??= new Intl.DateTimeFormat("ru-RU", {
+      timeZone: novosibirskZone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+    return novosibirskDisplayFormatter.format(date);
+  }
+
+  function validLocalMeetingMinute(value) {
+    return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) &&
+      !value.startsWith("0000-") && contactDate(value + ":00Z") !== null;
+  }
+
+  function meetingDate(value) {
+    const date = contactDate(value);
+    return date !== null && date.toISOString() === value &&
+      date.getUTCSeconds() === 0 && date.getUTCMilliseconds() === 0 ? date : null;
+  }
+
+  function novosibirskMinute(date) {
+    novosibirskMinuteFormatter ??= new Intl.DateTimeFormat("en-GB", {
+      timeZone: novosibirskZone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+    const parts = Object.fromEntries(novosibirskMinuteFormatter.formatToParts(date)
+      .filter(({type}) => type !== "literal").map(({type, value}) => [type, value]));
+    return parts.year.padStart(4, "0") + "-" + parts.month + "-" + parts.day + "T" + parts.hour + ":" + parts.minute;
+  }
+
   function nextPreviewStatus(status) {
     if (status === "В работе") return "Ожидаем документы";
     if (status === "Ожидаем документы") return "В работе";
@@ -203,24 +236,51 @@
     article.append(button);
   }
 
+  function renderPreviewMeeting(article, item, s, v) {
+    if (!localPreview || typeof item.id !== "string" || !previewUuid.test(item.id) ||
+        !Object.hasOwn(item, "meeting_at") || !Object.hasOwn(item, "can_schedule_meeting") ||
+        typeof item.can_schedule_meeting !== "boolean") return;
+    const scheduled = meetingDate(item.meeting_at);
+    if (item.status === meetingStatus && scheduled && item.can_schedule_meeting === false) {
+      const line = document.createElement("p");
+      const time = document.createElement("time");
+      time.dataset.meetingAt = "";
+      time.dateTime = scheduled.toISOString();
+      time.textContent = formatNovosibirsk(scheduled);
+      line.append("Встреча: ", time, " (Новосибирск)");
+      article.append(line);
+    } else if (item.status === "В работе" && item.meeting_at === null &&
+               item.can_schedule_meeting === true && isAssigned(item) && canVersionPreviewStatus(item.version)) {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "datetime-local";
+      input.step = "60";
+      input.dataset.write = "";
+      input.dataset.meetingLocal = "";
+      label.append(meetingInputLabel, input);
+      const button = writeButton(meetingActionLabel, () => {
+        if (!current(s, v) || !listReady || writePending) return;
+        return scheduleMeeting(item.id, input.value, item.version);
+      });
+      button.dataset.meetingAction = "";
+      article.append(label, button);
+    }
+  }
+
   function renderFirstContact(article, item, s, v) {
     if (!localPreview || typeof item.id !== "string" || !previewUuid.test(item.id) ||
         !Object.hasOwn(item, "first_contact_at") || typeof item.can_mark_first_contact !== "boolean") return;
     const recorded = contactDate(item.first_contact_at);
     if (recorded) {
-      contactFormatter ??= new Intl.DateTimeFormat("ru-RU", {
-        timeZone: "Asia/Novosibirsk", year: "numeric", month: "2-digit", day: "2-digit",
-        hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-      });
       const line = document.createElement("p");
       const time = document.createElement("time");
       time.dataset.firstContactAt = "";
       time.dateTime = recorded.toISOString();
-      time.textContent = contactFormatter.format(recorded);
+      time.textContent = formatNovosibirsk(recorded);
       line.append("Первый контакт: ", time, " (Новосибирск)");
       article.append(line);
     } else if (item.first_contact_at === null && item.can_mark_first_contact === true &&
-               nextPreviewStatus(item.status) !== null && isAssigned(item)) {
+               activeStatuses.has(item.status) && isAssigned(item)) {
       const button = writeButton("Отметить первый контакт", () => {
         if (!current(s, v) || !listReady || writePending || !globalThis.confirm(confirmContact)) return;
         return markFirstContact(item.id);
@@ -276,6 +336,7 @@
           article.append(previewId);
           renderFirstContact(article, item, renderedSession, renderedView);
           renderPreviewStatus(article, item, renderedSession, renderedView);
+          renderPreviewMeeting(article, item, renderedSession, renderedView);
         }
         if (!isAssigned(item) && item.status === "Новая" && (!localPreview || item.version === 0)) {
           article.append(writeButton("Взять в работу", () => {
@@ -401,6 +462,13 @@
         } else {
           announce("Подтверждение отметки не получено. Обновите список перед повтором.");
         }
+      } else if (action === "schedule_meeting") {
+        if (error.status === 404) announce("Заявка больше недоступна. Обновите список.");
+        else if (error.status === 400 || error.status === 422) {
+          announce("Сервер отклонил дату или назначение встречи. Проверьте время и обновите список.");
+        } else {
+          announce("Назначение встречи не подтверждено. Обновите список перед повтором.");
+        }
       } else if (action === "set_application_status") {
         if (error.status === 404) announce("Заявка больше недоступна. Обновите список.");
         else if (error.status === 400 || error.status === 422) {
@@ -439,6 +507,25 @@
       result.version === version + 1 && result.notified === false;
     return mutate("set_application_status", {id, status, expected_version: version},
       () => "Статус сохранён. Уведомления не отправлялись.", undefined, accepts);
+  }
+
+  function scheduleMeeting(id, scheduledLocal, version) {
+    if (!localPreview || typeof id !== "string" || !previewUuid.test(id) ||
+        !canVersionPreviewStatus(version)) return;
+    if (!validLocalMeetingMinute(scheduledLocal)) {
+      announce("Укажите корректные дату и время встречи по Новосибирску.");
+      return;
+    }
+    const accepts = result => {
+      if (result === null || typeof result !== "object" || Array.isArray(result) ||
+          Object.keys(result).length !== 5 || !["ok", "status", "version", "meeting_at", "notified"]
+            .every(key => Object.hasOwn(result, key)) || result.ok !== true || result.status !== meetingStatus ||
+          result.version !== version + 1 || result.notified !== false) return false;
+      const scheduled = meetingDate(result.meeting_at);
+      return scheduled !== null && novosibirskMinute(scheduled) === scheduledLocal;
+    };
+    return mutate("schedule_meeting", {id, scheduled_local: scheduledLocal, expected_version: version},
+      () => "Встреча назначена. Уведомления не отправлялись.", undefined, accepts);
   }
 
   function change(id, data) {
