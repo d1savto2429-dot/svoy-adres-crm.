@@ -37,7 +37,7 @@ class Element {
   }
 }
 
-function boot({location, expectLocal = false} = {}) {
+function boot({location, expectLocal = false, confirm = () => true} = {}) {
   const elements = {};
   for (const [, tag, attrs, id] of html.matchAll(/<([a-z][a-z0-9]*) ([^>]*?\bid="([^"]+)"[^>]*)>/gi)) {
     elements[id] = new Element(tag);
@@ -59,6 +59,7 @@ function boot({location, expectLocal = false} = {}) {
     document: {getElementById: $, createElement: tag => new Element(tag)},
     AbortController,
     location,
+    confirm,
     Option: class extends Element {
       constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
     },
@@ -351,4 +352,126 @@ test("production take request retains v5 shape without expected_version", async 
   assert.deepEqual(change.data, {action: "change", id: application.id, take: true});
   change.resolve(null, 400);
   await pending;
+});
+
+const contactFixture = {...previewFixture, id: "00000000-0000-4000-8000-000000000001",
+  assigned: true, version: 1, status: "В работе", first_contact_at: null, can_mark_first_contact: true};
+const recordedAt = "2026-12-10T17:14:00.000Z";
+const recordedFixture = {...contactFixture, first_contact_at: recordedAt, can_mark_first_contact: false};
+const contactLabel = "Отметить первый контакт";
+
+async function openContactPreview(items, options = {}) {
+  const page = boot({location: localPage, expectLocal: true, ...options});
+  page.$("password").value = previewKey;
+  const opening = page.$("form").onsubmit(submit);
+  page.next("apps").resolve(items);
+  await page.flush();
+  page.next("apps").resolve(items);
+  await opening;
+  return page;
+}
+
+test("first contact is hidden on v5 and old, unauthorized or malformed preview rows", async () => {
+  const normal = boot();
+  await normal.loginAndLoad([contactFixture, recordedFixture]);
+  assert.equal(normal.$("rows").buttons(contactLabel).length, 0);
+  assert.doesNotMatch(normal.$("rows").textContent, /Первый контакт:/);
+  const local = await openContactPreview([
+    {...previewFixture, id: contactFixture.id, status: "В работе", assigned: true},
+    {...contactFixture, id: "not-an-id"},
+    {...contactFixture, can_mark_first_contact: false},
+    {...contactFixture, can_mark_first_contact: "true"},
+    {...contactFixture, first_contact_at: undefined},
+    {...contactFixture, first_contact_at: "2026-02-31T12:01:00Z"},
+    {...contactFixture, status: "Новая", assigned: false},
+  ]);
+  assert.equal(local.$("rows").buttons(contactLabel).length, 0);
+  assert.doesNotMatch(local.$("rows").textContent, /Первый контакт:/);
+  assert.deepEqual(local.requests, []);
+});
+
+test("cancel or pending click cannot create a second contact request", async () => {
+  const asked = [];
+  let accepts = false;
+  const page = await openContactPreview([contactFixture], {confirm(text) { asked.push(text); return accepts; }});
+  const [mark] = page.$("rows").buttons(contactLabel);
+  assert.ok(mark);
+  assert.equal(mark.disabled, false);
+  assert.equal(mark.onclick(), undefined);
+  assert.deepEqual(page.requests, []);
+  assert.match(asked[0], /уже связались с клиентом.*только в тестовой CRM.*Уведомления не отправляются/);
+  accepts = true;
+  const pending = mark.onclick();
+  assert.equal(mark.disabled, true);
+  assert.equal(mark.onclick(), undefined);
+  assert.equal(asked.length, 2);
+  assert.equal(page.requests.length, 1);
+  assert.doesNotMatch(page.$("message").textContent, /Первый контакт отмечен/);
+  const request = page.next("mark_first_contact");
+  assert.deepEqual(request.data, {action: "mark_first_contact", id: contactFixture.id});
+  assert.equal(request.authorization, "Bearer " + previewKey);
+  request.resolve({ok: true, first_contact_at: recordedAt, replayed: false});
+  await page.flush();
+  page.next("apps").resolve([recordedFixture]);
+  await pending;
+  assert.equal(page.$("rows").buttons(contactLabel).length, 0);
+  assert.match(page.$("rows").textContent, /Первый контакт: 11\.12\.2026,?\s+00:14 \(Новосибирск\)/);
+  assert.equal(page.$("message").textContent, "Первый контакт отмечен. Уведомления не отправлялись.");
+});
+
+test("a replay can display the same first contact, not a new local timestamp", async () => {
+  const page = await openContactPreview([contactFixture]);
+  const pending = page.$("rows").buttons(contactLabel)[0].onclick();
+  page.next("mark_first_contact").resolve({ok: true, first_contact_at: recordedAt, replayed: true});
+  await page.flush();
+  page.next("apps").resolve([recordedFixture]);
+  await pending;
+  assert.match(page.$("rows").textContent, /11\.12\.2026,?\s+00:14/);
+  assert.equal(page.$("message").textContent, "Первый контакт уже был отмечен. Уведомления не отправлялись.");
+});
+
+test("HTTP errors or an invalid success receipt do not claim a saved contact", async () => {
+  for (const [status, response, wanted] of [
+    [400, null, /Сервер отклонил отметку/],
+    [404, null, /Заявка больше недоступна/],
+    [500, null, /Подтверждение отметки не получено/],
+    [200, {ok: true}, /Подтверждение отметки не получено/],
+    [200, {ok: true, first_contact_at: "2026-02-31T12:00:00Z", replayed: false}, /Подтверждение отметки не получено/],
+    [200, {ok: true, first_contact_at: recordedAt, replayed: "false"}, /Подтверждение отметки не получено/],
+  ]) {
+    const page = await openContactPreview([contactFixture]);
+    const [mark] = page.$("rows").buttons(contactLabel);
+    const pending = mark.onclick();
+    page.next("mark_first_contact").resolve(response, status);
+    await pending;
+    assert.equal(mark.disabled, false);
+    assert.deepEqual(page.requests, []);
+    assert.match(page.$("message").textContent, wanted);
+    assert.doesNotMatch(page.$("message").textContent, /Первый контакт отмечен/);
+  }
+});
+
+test("permission loss or expired session closes the preview without a contact receipt", async () => {
+  for (const [status, wanted] of [[403, /Доступ к CRM не подтверждён/], [401, /Срок входа истёк/]]) {
+    const page = await openContactPreview([contactFixture]);
+    const pending = page.$("rows").buttons(contactLabel)[0].onclick();
+    page.next("mark_first_contact").resolve(null, status);
+    await pending;
+    assert.equal(page.$("panel").hidden, true);
+    assert.equal(page.$("rows").textContent, "");
+    assert.match(page.$("message").textContent, wanted);
+  }
+});
+
+test("logout aborts a pending contact confirmation and discards a late receipt", async () => {
+  const page = await openContactPreview([contactFixture]);
+  const pending = page.$("rows").buttons(contactLabel)[0].onclick();
+  const request = page.next("mark_first_contact");
+  page.$("logout").onclick();
+  assert.equal(request.signal.aborted, true);
+  request.resolve({ok: true, first_contact_at: recordedAt, replayed: false});
+  await pending;
+  assert.equal(page.$("rows").textContent, "");
+  assert.equal(page.$("message").textContent, "");
+  assert.deepEqual(page.requests, []);
 });

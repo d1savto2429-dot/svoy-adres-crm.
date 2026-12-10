@@ -10,6 +10,10 @@
   const statuses = ["Новая", "В работе", "Ожидаем документы", "Назначена встреча", "Завершена", "Отменена"];
   const activeStatuses = new Set(statuses.slice(1, 4));
   const headings = {apps: "Заявки", clients: "Клиенты", tasks: "Календарь и задачи"};
+  const previewUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const contactIso = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-](?:0\d|1\d|2[0-3]):[0-5]\d)$/;
+  const confirmContact = "Подтверждаете, что уже связались с клиентом? Отметка сохраняется только в тестовой CRM. Уведомления не отправляются.";
+  let contactFormatter;
 
   let token = "";
   let items = [];
@@ -160,6 +164,47 @@
     return localPreview ? item.assigned === true : Boolean(item.assigned_telegram_id);
   }
 
+  function contactDate(value) {
+    if (typeof value !== "string") return null;
+    const match = contactIso.exec(value);
+    if (!match) return null;
+    const [, y, m, d, h, min, sec] = match;
+    const year = +y, month = +m, day = +d;
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (month < 1 || month > 12 || day < 1 || day > monthDays[month - 1] ||
+        +h > 23 || +min > 59 || +sec > 59) return null;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date : null;
+  }
+
+  function renderFirstContact(article, item, s, v) {
+    if (!localPreview || typeof item.id !== "string" || !previewUuid.test(item.id) ||
+        !Object.hasOwn(item, "first_contact_at") || typeof item.can_mark_first_contact !== "boolean") return;
+    const recorded = contactDate(item.first_contact_at);
+    if (recorded) {
+      contactFormatter ??= new Intl.DateTimeFormat("ru-RU", {
+        timeZone: "Asia/Novosibirsk", year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+      });
+      const line = document.createElement("p");
+      const time = document.createElement("time");
+      time.dataset.firstContactAt = "";
+      time.dateTime = recorded.toISOString();
+      time.textContent = contactFormatter.format(recorded);
+      line.append("Первый контакт: ", time, " (Новосибирск)");
+      article.append(line);
+    } else if (item.first_contact_at === null && item.can_mark_first_contact === true &&
+               item.status === "В работе" && isAssigned(item)) {
+      const button = writeButton("Отметить первый контакт", () => {
+        if (!current(s, v) || !listReady || writePending || !globalThis.confirm(confirmContact)) return;
+        return markFirstContact(item.id);
+      });
+      button.dataset.firstContactAction = "";
+      article.append(button);
+    }
+  }
+
   function renderList() {
     if (!token || !listReady || mode === "tasks") return;
     const query = normalized($("search").value);
@@ -204,6 +249,7 @@
           previewId.dataset.previewApplicationId = item.id;
           previewId.textContent = "ID тестовой заявки: " + item.id;
           article.append(previewId);
+          renderFirstContact(article, item, renderedSession, renderedView);
         }
         if (!isAssigned(item) && item.status === "Новая" && (!localPreview || item.version === 0)) {
           article.append(writeButton("Взять в работу", () => {
@@ -306,7 +352,7 @@
     if (current(s, v)) announce(updated ? message : message + " Список не обновился. Откройте раздел ещё раз.");
   }
 
-  async function mutate(action, data, success, afterSuccess) {
+  async function mutate(action, data, success, afterSuccess, validate = result => result?.ok === true) {
     if (!token || !listReady || writePending) return;
     const s = session, v = view, section = mode;
     writePending = true;
@@ -315,13 +361,20 @@
     try {
       const result = await api(action, data, s);
       if (s !== session) return;
-      if (result?.ok !== true) throw new Error("Unconfirmed write");
+      if (!validate(result)) throw new Error("Unconfirmed write");
       if (afterSuccess) afterSuccess();
       if (current(s, v)) await refreshWithMessage(s, section, success(result));
     } catch (error) {
       if (!current(s, v)) return;
       if (error.status === 409) {
         await refreshWithMessage(s, section, "Запись уже изменилась. Проверьте актуальные данные перед повтором.");
+      } else if (action === "mark_first_contact") {
+        if (error.status === 404) announce("Заявка больше недоступна. Обновите список.");
+        else if (error.status === 400 || error.status === 422) {
+          announce("Сервер отклонил отметку. Обновите список и повторите.");
+        } else {
+          announce("Подтверждение отметки не получено. Обновите список перед повтором.");
+        }
       } else if (error.status === 400) {
         announce("Сервер отклонил введённые данные. Проверьте поля и повторите.");
       } else {
@@ -333,6 +386,15 @@
         syncControls();
       }
     }
+  }
+
+  function markFirstContact(id) {
+    if (!localPreview || typeof id !== "string" || !previewUuid.test(id)) return;
+    return mutate("mark_first_contact", {id}, result => result.replayed
+      ? "Первый контакт уже был отмечен. Уведомления не отправлялись."
+      : "Первый контакт отмечен. Уведомления не отправлялись.",
+    undefined, result => result?.ok === true && typeof result.replayed === "boolean" &&
+      Object.hasOwn(result, "first_contact_at") && contactDate(result.first_contact_at) !== null);
   }
 
   function change(id, data) {
