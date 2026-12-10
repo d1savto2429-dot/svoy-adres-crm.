@@ -475,3 +475,163 @@ test("logout aborts a pending contact confirmation and discards a late receipt",
   assert.equal(page.$("message").textContent, "");
   assert.deepEqual(page.requests, []);
 });
+
+const awaitDocs = "Ожидаем документы";
+const inProgress = "В работе";
+const statusFixture = {...recordedFixture, allowed_statuses: [awaitDocs]};
+const waitingFixture = {...statusFixture, version: 2, status: awaitDocs, allowed_statuses: [inProgress]};
+
+test("only a well-formed permitted loopback row shows its reversible next status", async () => {
+  const normal = boot();
+  await normal.loginAndLoad([{...statusFixture, assigned_telegram_id: "synthetic-staff"}]);
+  assert.equal(normal.$("rows").buttons(awaitDocs).length, 0);
+  assert.equal(normal.$("rows").buttons("Сохранить статус").length, 1);
+
+  const local = await openContactPreview([
+    recordedFixture,
+    {...statusFixture, id: "not-an-id"},
+    {...statusFixture, assigned: false},
+    {...statusFixture, status: "Новая"},
+    {...statusFixture, status: "Завершена"},
+    {...statusFixture, version: "1"},
+    {...statusFixture, version: 1.5},
+    {...statusFixture, version: 0},
+    {...statusFixture, version: -1},
+    {...statusFixture, version: 2147483647},
+    {...statusFixture, allowed_statuses: awaitDocs},
+    {...statusFixture, allowed_statuses: []},
+    {...statusFixture, allowed_statuses: [inProgress]},
+    {...statusFixture, allowed_statuses: [awaitDocs, awaitDocs]},
+    {...statusFixture, allowed_statuses: [awaitDocs, "Завершена"]},
+    statusFixture,
+    waitingFixture,
+  ]);
+  assert.equal(local.$("rows").buttons(awaitDocs).length, 1);
+  assert.equal(local.$("rows").buttons(inProgress).length, 1);
+  assert.equal(local.$("rows").buttons("Сохранить статус").length, 0);
+  assert.deepEqual(local.requests, []);
+});
+
+test("status uses the exact preview payload, permits only one in-flight write, and preserves contact across refreshes", async () => {
+  const page = await openContactPreview([statusFixture]);
+  const [$forward] = page.$("rows").buttons(awaitDocs);
+  assert.equal($forward.dataset.applicationStatusAction, awaitDocs);
+  const forward = $forward.onclick();
+  assert.equal($forward.disabled, true);
+  assert.equal($forward.onclick(), undefined);
+  assert.equal(page.requests.length, 1);
+  assert.doesNotMatch(page.$("message").textContent, /Статус сохранён/);
+  const request = page.next("set_application_status");
+  assert.equal(request.authorization, "Bearer " + previewKey);
+  assert.deepEqual(request.data, {action: "set_application_status", id: statusFixture.id, status: awaitDocs, expected_version: 1});
+  request.resolve({ok: true, status: awaitDocs, version: 2, notified: false});
+  await page.flush();
+  page.next("apps").resolve([waitingFixture]);
+  await forward;
+  assert.equal(page.$("message").textContent, "Статус сохранён. Уведомления не отправлялись.");
+  assert.match(page.$("rows").textContent, /Первый контакт: 11\.12\.2026,?\s+00:14/);
+  assert.equal($forward.onclick(), undefined);
+
+  const [$backward] = page.$("rows").buttons(inProgress);
+  const backward = $backward.onclick();
+  const returning = page.next("set_application_status");
+  assert.deepEqual(returning.data, {action: "set_application_status", id: statusFixture.id, status: inProgress, expected_version: 2});
+  returning.resolve({ok: true, status: inProgress, version: 3, notified: false});
+  await page.flush();
+  page.next("apps").resolve([{...statusFixture, version: 3}]);
+  await backward;
+  assert.match(page.$("rows").textContent, /Первый контакт: 11\.12\.2026,?\s+00:14/);
+  assert.equal(page.requests.length, 0);
+});
+
+test("status conflicts refresh the authoritative row with no success receipt", async () => {
+  const page = await openContactPreview([statusFixture]);
+  const pending = page.$("rows").buttons(awaitDocs)[0].onclick();
+  page.next("set_application_status").resolve(null, 409);
+  await page.flush();
+  page.next("apps").resolve([waitingFixture]);
+  await pending;
+  assert.match(page.$("message").textContent, /Запись уже изменилась/);
+  assert.doesNotMatch(page.$("message").textContent, /Статус сохранён/);
+  assert.equal(page.$("rows").buttons(awaitDocs).length, 0);
+  assert.equal(page.$("rows").buttons(inProgress).length, 1);
+});
+
+test("errors and malformed status acknowledgements never show a false save or notification", async () => {
+  const exact = {ok: true, status: awaitDocs, version: 2, notified: false};
+  for (const [http, reply, pattern] of [
+    [400, null, /Сервер отклонил смену статуса/],
+    [422, null, /Сервер отклонил смену статуса/],
+    [404, null, /Заявка больше недоступна/],
+    [500, null, /Смена статуса не подтверждена/],
+    [200, {ok: true}, /Смена статуса не подтверждена/],
+    [200, {...exact, status: inProgress}, /Смена статуса не подтверждена/],
+    [200, {...exact, version: 1}, /Смена статуса не подтверждена/],
+    [200, {...exact, version: 3}, /Смена статуса не подтверждена/],
+    [200, {...exact, version: "2"}, /Смена статуса не подтверждена/],
+    [200, {...exact, notified: true}, /Смена статуса не подтверждена/],
+    [200, {...exact, debug: true}, /Смена статуса не подтверждена/],
+  ]) {
+    const page = await openContactPreview([statusFixture]);
+    const [button] = page.$("rows").buttons(awaitDocs);
+    const pending = button.onclick();
+    page.next("set_application_status").resolve(reply, http);
+    await pending;
+    assert.match(page.$("message").textContent, pattern);
+    assert.doesNotMatch(page.$("message").textContent, /Статус сохранён|Клиент уведомлён/);
+    assert.equal(button.disabled, false);
+    assert.deepEqual(page.requests, []);
+  }
+});
+
+test("permission loss and logout cannot retain an application status write in the preview", async () => {
+  const page = await openContactPreview([statusFixture]);
+  const denied = page.$("rows").buttons(awaitDocs)[0].onclick();
+  page.next("set_application_status").resolve(null, 403);
+  await denied;
+  assert.equal(page.$("panel").hidden, true);
+  assert.match(page.$("message").textContent, /Доступ к CRM не подтверждён/);
+
+  const second = await openContactPreview([statusFixture]);
+  const pending = second.$("rows").buttons(awaitDocs)[0].onclick();
+  const request = second.next("set_application_status");
+  second.$("logout").onclick();
+  assert.equal(request.signal.aborted, true);
+  request.resolve({ok: true, status: awaitDocs, version: 2, notified: false});
+  await pending;
+  assert.equal(second.$("rows").textContent, "");
+  assert.equal(second.$("message").textContent, "");
+  assert.deepEqual(second.requests, []);
+});
+
+test("waiting for documents still permits the first-contact marker only with the separate grant", async () => {
+  const row = {...waitingFixture, first_contact_at: null, can_mark_first_contact: true};
+  const page = await openContactPreview([row, {...row, can_mark_first_contact: false}]);
+  assert.equal(page.$("rows").buttons(contactLabel).length, 1);
+  const pending = page.$("rows").buttons(contactLabel)[0].onclick();
+  const request = page.next("mark_first_contact");
+  assert.deepEqual(request.data, {action: "mark_first_contact", id: waitingFixture.id});
+  request.resolve({ok: true, first_contact_at: recordedAt, replayed: false});
+  await page.flush();
+  page.next("apps").resolve([waitingFixture]);
+  await pending;
+  assert.equal(page.$("rows").buttons(contactLabel).length, 0);
+  assert.equal(page.$("rows").buttons(inProgress).length, 1);
+});
+
+test("live v5 status form continues sending the original change action without a revision", async () => {
+  const page = boot();
+  const row = {...statusFixture, assigned_telegram_id: "synthetic-staff"};
+  await page.loginAndLoad([row]);
+  assert.equal(page.$("rows").buttons(awaitDocs).length, 0);
+  const select = page.$("rows").children[0].children.find(element => element.tagName === "select");
+  select.value = awaitDocs;
+  const pending = page.$("rows").buttons("Сохранить статус")[0].onclick();
+  const request = page.next("change");
+  assert.deepEqual(request.data, {action: "change", id: row.id, status: awaitDocs});
+  request.resolve({ok: true, notified: true});
+  await page.flush();
+  page.next("apps").resolve([{...row, status: awaitDocs}]);
+  await pending;
+  assert.equal(page.$("message").textContent, "Сохранено. Клиент уведомлён.");
+});

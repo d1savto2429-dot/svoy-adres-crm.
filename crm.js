@@ -10,6 +10,7 @@
   const statuses = ["Новая", "В работе", "Ожидаем документы", "Назначена встреча", "Завершена", "Отменена"];
   const activeStatuses = new Set(statuses.slice(1, 4));
   const headings = {apps: "Заявки", clients: "Клиенты", tasks: "Календарь и задачи"};
+  const maxPreviewStatusVersion = 2147483646;
   const previewUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const contactIso = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-](?:0\d|1\d|2[0-3]):[0-5]\d)$/;
   const confirmContact = "Подтверждаете, что уже связались с клиентом? Отметка сохраняется только в тестовой CRM. Уведомления не отправляются.";
@@ -178,6 +179,30 @@
     return Number.isFinite(date.getTime()) ? date : null;
   }
 
+  function nextPreviewStatus(status) {
+    if (status === "В работе") return "Ожидаем документы";
+    if (status === "Ожидаем документы") return "В работе";
+    return null;
+  }
+
+  function canVersionPreviewStatus(version) {
+    return Number.isInteger(version) && version >= 1 && version <= maxPreviewStatusVersion;
+  }
+
+  function renderPreviewStatus(article, item, s, v) {
+    const target = nextPreviewStatus(item.status);
+    if (!localPreview || target === null || typeof item.id !== "string" || !previewUuid.test(item.id) ||
+        !isAssigned(item) || !canVersionPreviewStatus(item.version) ||
+        !Array.isArray(item.allowed_statuses) || item.allowed_statuses.length !== 1 ||
+        item.allowed_statuses[0] !== target) return;
+    const button = writeButton(target, () => {
+      if (!current(s, v) || !listReady || writePending) return;
+      return setPreviewStatus(item.id, target, item.version);
+    });
+    button.dataset.applicationStatusAction = target;
+    article.append(button);
+  }
+
   function renderFirstContact(article, item, s, v) {
     if (!localPreview || typeof item.id !== "string" || !previewUuid.test(item.id) ||
         !Object.hasOwn(item, "first_contact_at") || typeof item.can_mark_first_contact !== "boolean") return;
@@ -195,7 +220,7 @@
       line.append("Первый контакт: ", time, " (Новосибирск)");
       article.append(line);
     } else if (item.first_contact_at === null && item.can_mark_first_contact === true &&
-               item.status === "В работе" && isAssigned(item)) {
+               nextPreviewStatus(item.status) !== null && isAssigned(item)) {
       const button = writeButton("Отметить первый контакт", () => {
         if (!current(s, v) || !listReady || writePending || !globalThis.confirm(confirmContact)) return;
         return markFirstContact(item.id);
@@ -250,6 +275,7 @@
           previewId.textContent = "ID тестовой заявки: " + item.id;
           article.append(previewId);
           renderFirstContact(article, item, renderedSession, renderedView);
+          renderPreviewStatus(article, item, renderedSession, renderedView);
         }
         if (!isAssigned(item) && item.status === "Новая" && (!localPreview || item.version === 0)) {
           article.append(writeButton("Взять в работу", () => {
@@ -375,6 +401,13 @@
         } else {
           announce("Подтверждение отметки не получено. Обновите список перед повтором.");
         }
+      } else if (action === "set_application_status") {
+        if (error.status === 404) announce("Заявка больше недоступна. Обновите список.");
+        else if (error.status === 400 || error.status === 422) {
+          announce("Сервер отклонил смену статуса. Обновите список и повторите.");
+        } else {
+          announce("Смена статуса не подтверждена. Обновите список перед повтором.");
+        }
       } else if (error.status === 400) {
         announce("Сервер отклонил введённые данные. Проверьте поля и повторите.");
       } else {
@@ -395,6 +428,17 @@
       : "Первый контакт отмечен. Уведомления не отправлялись.",
     undefined, result => result?.ok === true && typeof result.replayed === "boolean" &&
       Object.hasOwn(result, "first_contact_at") && contactDate(result.first_contact_at) !== null);
+  }
+
+  function setPreviewStatus(id, status, version) {
+    if (!localPreview || typeof id !== "string" || !previewUuid.test(id) ||
+        nextPreviewStatus(status) === null || !canVersionPreviewStatus(version)) return;
+    const accepts = result => result !== null && typeof result === "object" && !Array.isArray(result) &&
+      Object.keys(result).length === 4 && ["ok", "status", "version", "notified"]
+        .every(key => Object.hasOwn(result, key)) && result.ok === true && result.status === status &&
+      result.version === version + 1 && result.notified === false;
+    return mutate("set_application_status", {id, status, expected_version: version},
+      () => "Статус сохранён. Уведомления не отправлялись.", undefined, accepts);
   }
 
   function change(id, data) {
