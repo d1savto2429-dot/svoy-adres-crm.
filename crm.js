@@ -3,8 +3,10 @@
 
   // Keep the existing API everywhere except the explicit loopback-only fixture page.
   const address = globalThis.location;
-  const localPreview = address?.protocol === "http:" && address.hostname === "127.0.0.1" &&
-    address.pathname === "/crm-preview-ui/" && address.search === "?local-preview=1";
+  const fixtureOrigin = address?.protocol === "http:" && address.hostname === "127.0.0.1" &&
+    address.pathname === "/crm-preview-ui/";
+  const sharedCalendar = fixtureOrigin && address.search === "?local-preview=1&calendar=1";
+  const localPreview = fixtureOrigin && (address.search === "?local-preview=1" || sharedCalendar);
   const endpoint = localPreview ? "/crm-preview" : "https://epdwenynvnhpdfsmcxlk.supabase.co/functions/v1/crm";
   const $ = id => document.getElementById(id);
   const statuses = ["Новая", "В работе", "Ожидаем документы", "Назначена встреча", "Завершена", "Отменена"];
@@ -361,9 +363,49 @@
     syncControls();
   }
 
-  function renderCalendar(tasks, apps) {
+  function parseCalendarMeetings(rows) {
+    if (!Array.isArray(rows)) throw new Error("Invalid meeting list");
+    const ids = new Set();
+    return rows.map(row => {
+      const date = meetingDate(row?.meeting_at);
+      if (!date || typeof row.application_id !== "string" || !previewUuid.test(row.application_id) ||
+          ids.has(row.application_id) || typeof row.service !== "string" || !row.service.trim() ||
+          typeof row.assignee_label !== "string" || !row.assignee_label.trim()) {
+        throw new Error("Invalid meeting");
+      }
+      ids.add(row.application_id);
+      return {id: row.application_id, date, service: row.service, assignee: row.assignee_label};
+    }).sort((a, b) => a.date - b.date || a.id.localeCompare(b.id));
+  }
+
+  function renderSharedMeetings(meetings) {
+    const heading = document.createElement("h2");
+    heading.textContent = "Встречи агентства";
+    $("rows").append(heading);
+    for (const meeting of meetings ?? []) {
+      const article = card([
+        "Встреча: " + meeting.service,
+        "Ответственный: " + meeting.assignee,
+        "ID тестовой заявки: " + meeting.id,
+      ]);
+      article.dataset.calendarMeeting = meeting.id;
+      const time = document.createElement("time");
+      time.dateTime = meeting.date.toISOString();
+      time.textContent = formatNovosibirsk(meeting.date) + " (Новосибирск)";
+      article.append(time);
+      $("rows").append(article);
+    }
+    if (meetings === null) $("rows").append(card(["Не удалось загрузить встречи. Откройте календарь ещё раз."]));
+    else if (!meetings.length) $("rows").append(card(["Нет назначенных встреч."]));
+    const tasksHeading = document.createElement("h2");
+    tasksHeading.textContent = "Задачи";
+    $("rows").append(tasksHeading);
+  }
+
+  function renderCalendar(tasks, apps, meetings) {
+    if (sharedCalendar) renderSharedMeetings(meetings);
     const renderedSession = session, renderedView = view;
-    $("taskform").hidden = false;
+    $("taskform").hidden = sharedCalendar;
     $("taskapp").replaceChildren(new Option("Без заявки", ""));
     for (const app of apps) $("taskapp").append(new Option(app.service + " — " + app.status, app.id));
     for (const task of tasks) {
@@ -373,7 +415,7 @@
         task.location, task.applications?.service,
         task.completed_at ? "Выполнено" : due < Date.now() ? "Просрочено" : "Запланировано",
       ]);
-      if (!task.completed_at) {
+      if (!sharedCalendar && !task.completed_at) {
         article.append(writeButton("Выполнено", () => {
           if (current(renderedSession, renderedView)) {
             return mutate("task_done", {id: task.id}, () => "Задача выполнена.");
@@ -404,14 +446,15 @@
     announce("Загрузка…");
     syncControls();
     try {
-      const [data, apps] = action === "tasks"
-        ? await Promise.all([api("tasks", {}, s), api("apps", {}, s)])
+      const [data, apps, meetingRows] = action === "tasks"
+        ? await Promise.all([api("tasks", {}, s), api("apps", {}, s),
+          ...(sharedCalendar ? [api("list_meetings", {}, s).then(parseCalendarMeetings).catch(() => null)] : [])])
         : [await api(action, {}, s), []];
       if (!current(s, v)) return false;
       if (!Array.isArray(data) || !Array.isArray(apps)) throw new Error("Invalid list");
       items = data;
       listReady = true;
-      if (action === "tasks") renderCalendar(data, apps);
+      if (action === "tasks") renderCalendar(data, apps, meetingRows);
       else {
         if (action === "apps") setServiceOptions(data, previousService);
         renderList();

@@ -824,3 +824,58 @@ test("v5 keeps the original meeting status action and never displays loopback bo
   assert.doesNotMatch(normal.$("rows").textContent, /Встреча:/);
   assert.equal(normal.$("message").textContent, "Сохранено. Уведомление не подтверждено.");
 });
+
+const sharedCalendarPage = {...localPage, search: "?local-preview=1&calendar=1"};
+const sharedMeeting = {
+  application_id: contactFixture.id, meeting_at: "2026-12-12T17:10:00.000Z",
+  service: "Аренда — Сдать", assignee_label: "Сотрудник 1 (тест)",
+};
+const existingTask = { title:"Звонок по объекту", due_at:"2026-12-13T06:00:00.000Z", completed_at:"2026-12-13T07:00:00.000Z" };
+function requestSharedCalendar(page, meetings, code = 200) {
+  const wait = page.$("calendar").onclick();
+  page.next("tasks").resolve([existingTask]);
+  page.next("apps").resolve([]);
+  page.next("list_meetings").resolve(meetings,code);
+  return wait;
+}
+
+test("shared calendar shows the saved meeting on its Novosibirsk date without replacing existing tasks", async () => {
+  const page=await openContactPreview([], {location:sharedCalendarPage});
+  await requestSharedCalendar(page,[sharedMeeting]);
+  const rows=page.$("rows");
+  assert.match(rows.textContent,/Встречи агентства/);
+  assert.match(rows.textContent,/Ответственный: Сотрудник 1/);
+  assert.match(rows.textContent,/13\.12\.2026.*00:10/);
+  assert.match(rows.textContent,/Звонок по объекту/);
+  assert.equal(rows.children.filter(r=>r.dataset.calendarMeeting===sharedMeeting.application_id).length,1);
+  await requestSharedCalendar(page,[]);
+  assert.match(rows.textContent,/Нет назначенных встреч/);
+  assert.doesNotMatch(rows.textContent,/Аренда/);
+});
+
+test("duplicate or malformed meeting data cannot impersonate a valid calendar, existing tasks remain visible", async () => {
+  const page=await openContactPreview([], {location:sharedCalendarPage});
+  for(const [rows,code] of [
+    [[sharedMeeting,sharedMeeting],200],
+    [[{...sharedMeeting,meeting_at:"2026-12-32T17:10:00.000Z"}],200],
+    [null,503],
+  ]) {
+    await requestSharedCalendar(page,rows,code);
+    assert.match(page.$("rows").textContent,/Не удалось загрузить встречи/);
+    assert.match(page.$("rows").textContent,/Звонок по объекту/);
+    assert.doesNotMatch(page.$("rows").textContent,/Ответственный/);
+  }
+});
+
+test("calendar reply arriving after logout never paints meetings", async () => {
+  const page=await openContactPreview([], {location:sharedCalendarPage});
+  const load=page.$("calendar").onclick();
+  page.next("tasks").resolve([existingTask]);
+  page.next("apps").resolve([]);
+  const late=page.next("list_meetings");
+  page.$("logout").onclick();
+  late.resolve([sharedMeeting]);
+  await load;
+  assert.equal(page.$("rows").textContent,"");
+  assert.equal(page.$("panel").hidden,true);
+});
