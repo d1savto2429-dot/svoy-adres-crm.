@@ -5,7 +5,8 @@
   const address = globalThis.location;
   const fixtureOrigin = address?.protocol === "http:" && address.hostname === "127.0.0.1" &&
     address.pathname === "/crm-preview-ui/";
-  const sharedCalendar = fixtureOrigin && address.search === "?local-preview=1&calendar=1";
+  const rentalInterest = fixtureOrigin && address.search === "?local-preview=1&calendar=1&catalog=1";
+  const sharedCalendar = rentalInterest || (fixtureOrigin && address.search === "?local-preview=1&calendar=1");
   const localPreview = fixtureOrigin && (address.search === "?local-preview=1" || sharedCalendar);
   const endpoint = localPreview ? "/crm-preview" : "https://epdwenynvnhpdfsmcxlk.supabase.co/functions/v1/crm";
   const $ = id => document.getElementById(id);
@@ -336,6 +337,17 @@
           previewId.dataset.previewApplicationId = item.id;
           previewId.textContent = "ID тестовой заявки: " + item.id;
           article.append(previewId);
+          if (rentalInterest && item.property && typeof item.property.id === "string" &&
+              previewUuid.test(item.property.id) && typeof item.property.title === "string" &&
+              item.property.title.trim().length && [...item.property.title].length <= 80) {
+            const line = document.createElement("p");
+            const property = document.createElement("a");
+            property.href = "/catalog/" + item.property.id;
+            property.textContent = item.property.title;
+            property.dataset.previewRental = item.property.id;
+            line.append("Объект аренды: ", property);
+            article.append(line);
+          }
           renderFirstContact(article, item, renderedSession, renderedView);
           renderPreviewStatus(article, item, renderedSession, renderedView);
           renderPreviewMeeting(article, item, renderedSession, renderedView);

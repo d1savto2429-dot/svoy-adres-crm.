@@ -879,3 +879,14 @@ test("calendar reply arriving after logout never paints meetings", async () => {
   assert.equal(page.$("rows").textContent,"");
   assert.equal(page.$("panel").hidden,true);
 });
+
+test("property link appears only in the exact local catalog mode with valid server data", async () => {
+  const row = {...contactFixture, property:{id:"00000000-0000-4000-8000-000000000101",title:"Учебная квартира"}};
+  const linkMode = {...localPage,search:"?local-preview=1&calendar=1&catalog=1"};
+  const page = await openContactPreview([row],{location:linkMode});
+  assert.match(page.$("rows").textContent,/Объект аренды: Учебная квартира/);
+  const oldMode = await openContactPreview([row],{location:sharedCalendarPage});
+  assert.doesNotMatch(oldMode.$("rows").textContent,/Объект аренды/);
+  const invalid = await openContactPreview([{...row,property:{...row.property,id:"not-a-property"}}],{location:linkMode});
+  assert.doesNotMatch(invalid.$("rows").textContent,/Объект аренды/);
+});
